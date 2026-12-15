@@ -1,0 +1,125 @@
+name: Build IPA
+
+# Manual build: Actions → Build IPA → Run workflow.
+# Pushing a tag like v0.9.72 also builds and attaches the files to a GitHub Release.
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: "Which signature variant to build"
+        type: choice
+        default: standard
+        options:
+          - standard     # entitlements.plist (App Group), for SideStore/AltStore/Feather etc.
+          - trollstore   # entitlements-trollstore.plist, output .tipa
+          - hotd0g       # entitlements-hotd0g.plist (App Group + Siri)
+          - all
+      skip_tests:
+        description: "Skip the regression tests (faster, but the IPA is unverified)"
+        type: boolean
+        default: false
+      xcode:
+        description: "Xcode version (blank = newest stable on the runner, e.g. 26.2)"
+        type: string
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # The sources use iOS 26 APIs, so an iOS 26+ SDK (Xcode 26+) is required.
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      VARIANT: ${{ github.event.inputs.variant || 'all' }}
+      SKIP_TESTS: ${{ github.event.inputs.skip_tests || 'false' }}
+      XCODE_WANTED: ${{ github.event.inputs.xcode || '' }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          set -euo pipefail
+          if [[ -n "$XCODE_WANTED" ]]; then
+            XCODE="/Applications/Xcode_${XCODE_WANTED}.app"
+            [[ -d "$XCODE" ]] || { echo "Xcode $XCODE_WANTED is not on this runner:"; ls -d /Applications/Xcode*.app; exit 1; }
+          else
+            # Newest non-beta Xcode on the runner.
+            XCODE=$(ls -d /Applications/Xcode_*.app | grep -viE 'beta|rc' | sort -V | tail -1)
+          fi
+          echo "Using $XCODE"
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          python3 --version
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/out"
+          mkdir -p "$OUT"
+          VERSION=$(plutil -extract CFBundleShortVersionString raw -o - Info.plist)
+          BUILD=$(plutil -extract CFBundleVersion raw -o - Info.plist)
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "BUILD=$BUILD" >> "$GITHUB_ENV"
+
+          if [[ "$SKIP_TESTS" == "true" ]]; then export WQ_SKIP_PREFLIGHT=1; fi
+
+          case "$VARIANT" in
+            all) variants=(standard trollstore hotd0g) ;;
+            *)   variants=("$VARIANT") ;;
+          esac
+
+          first=1
+          for v in "${variants[@]}"; do
+            case "$v" in
+              standard)   ent=entitlements.plist;            name="WQFiles-$VERSION.ipa" ;;
+              trollstore) ent=entitlements-trollstore.plist; name="WQFiles-$VERSION-trollstore.tipa" ;;
+              hotd0g)     ent=entitlements-hotd0g.plist;     name="WQFiles-$VERSION-hotd0g.ipa" ;;
+            esac
+            echo "::group::Build $v ($ent)"
+            # The regression suite only has to pass once per run.
+            if [[ $first -eq 0 ]]; then export WQ_SKIP_PREFLIGHT=1; fi
+            WQ_ENTITLEMENTS="$PWD/$ent" WQFILES_FINAL_IPA="$OUT/$name" ./build.sh
+            first=0
+            echo "::endgroup::"
+          done
+          ls -la "$OUT"
+          (cd "$OUT" && shasum -a 256 * | tee SHA256SUMS.txt)
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WQFiles-${{ env.VERSION }}-${{ env.BUILD }}
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload test logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs
+          path: .work/tests/
+          if-no-files-found: ignore
+
+      - name: Publish release (tag builds only)
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          NOTES="RELEASE_NOTES_${VERSION}.md"
+          [[ -f "$NOTES" ]] || NOTES=/dev/null
+          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/out/* \
+            --title "WQ Files $VERSION ($BUILD)" --notes-file "$NOTES" \
+            || gh release upload "$GITHUB_REF_NAME" "$RUNNER_TEMP"/out/* --clobber
