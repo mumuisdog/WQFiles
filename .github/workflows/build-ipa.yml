@@ -18,6 +18,14 @@ on:
         description: "Skip the regression tests (faster, but the IPA is unverified)"
         type: boolean
         default: false
+      runner:
+        description: "macOS runner (switch if a run is never picked up)"
+        type: choice
+        default: macos-26
+        options:
+          - macos-26
+          - macos-15
+          - macos-latest
       xcode:
         description: "Xcode version (blank = newest stable on the runner, e.g. 26.2)"
         type: string
@@ -36,7 +44,7 @@ concurrency:
 jobs:
   build:
     # The sources use iOS 26 APIs, so an iOS 26+ SDK (Xcode 26+) is required.
-    runs-on: macos-26
+    runs-on: ${{ github.event.inputs.runner || 'macos-26' }}
     timeout-minutes: 60
     env:
       VARIANT: ${{ github.event.inputs.variant || 'all' }}
@@ -55,6 +63,11 @@ jobs:
           else
             # Newest non-beta Xcode on the runner.
             XCODE=$(ls -d /Applications/Xcode_*.app | grep -viE 'beta|rc' | sort -V | tail -1)
+          fi
+          MAJOR=$(defaults read "$XCODE/Contents/Info" CFBundleShortVersionString | cut -d. -f1)
+          if (( MAJOR < 26 )); then
+            echo "::error::$XCODE is older than Xcode 26; this runner has no iOS 26 SDK. Pick macos-26."
+            exit 1
           fi
           echo "Using $XCODE"
           sudo xcode-select -s "$XCODE/Contents/Developer"
