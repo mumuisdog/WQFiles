@@ -393,6 +393,29 @@ BOOL wq_system_areas_reachable(void)
     return NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 && wq_worse_query_supported_os();
 }
 
+static BOOL wq_app_group_entitled(void)
+{
+    static BOOL entitled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        SecTaskRef task = SecTaskCreateFromSelf(kCFAllocatorDefault);
+        if (!task) return;
+        CFTypeRef value = SecTaskCopyValueForEntitlement(task, CFSTR("com.apple.security.application-groups"), NULL);
+        if (value) {
+            id groups = (__bridge id)value;
+            entitled = [groups isKindOfClass:NSArray.class] && [groups count] > 0;
+            CFRelease(value);
+        }
+        CFRelease(task);
+    });
+    return entitled;
+}
+
+BOOL wq_system_areas_offered(void)
+{
+    return wq_system_areas_reachable() && wq_app_group_entitled();
+}
+
 // What Library looks like when the Caches swap can't be undone, for the Log:
 // the swap marker, the preserved folder and what Caches is now.
 static NSString *wq_cache_state(int library)
@@ -610,6 +633,7 @@ static int64_t wq_hotdog_grant_handle(NSString *key)
 // Default "available" keeps every older scan fixture on its original path.
 static int wq_test_worse_query_available_override = 1;
 static NSArray<NSString *> *(^wq_test_hotdog_enumerator)(NSString *);
+static BOOL (^wq_test_grant_hook)(NSString *path);
 
 void wq_test_set_worse_query_available(BOOL available)
 {
@@ -688,6 +712,13 @@ static NSArray<NSString *> *wq_direct_container_children(NSString *base)
 BOOL wq_grant(NSString *path)
 {
     int saved = errno;
+#ifdef WQ_ACCESS_TESTING
+    if (wq_test_grant_hook) {
+        BOOL granted = wq_test_grant_hook(path);
+        errno = saved;
+        return granted;
+    }
+#endif
     BOOL granted = wq_grant_unchecked(path);
     errno = saved;
     return granted;
@@ -1737,6 +1768,27 @@ NSString *wq_permission_hint(NSString *path, BOOL forWriting)
             owner, st.st_mode & 07777, forWriting ? WQLocalized(@"change") : WQLocalized(@"read"), (int)me, forWriting ? WQLocalized(@"change") : WQLocalized(@"open"));
 }
 
+NSString *wq_write_refusal(NSString *path)
+{
+    NSString *permissionHint = wq_permission_hint(path, YES);
+    if (permissionHint) return permissionHint;
+    if (wq_is_backup_storage_path(path)) return nil;   // the editors refuse those themselves
+    int parent = wq_open_directory_flags(path.stringByDeletingLastPathComponent, O_SEARCH);
+    if (parent < 0) return nil;   // unreadable too: the viewer says why
+    const char *name = path.lastPathComponent.fileSystemRepresentation;
+    // O_RDWR without O_TRUNC, as wq_write_checked opens it: nothing is changed.
+    int fd = WQOpenRegularAt(parent, name, O_RDWR, 0);
+    if (fd < 0 && wq_is_denied(errno) && wq_grant(path)) fd = WQOpenRegularAt(parent, name, O_RDWR, 0);
+    int err = errno;
+    close(parent);
+    if (fd >= 0) { close(fd); return nil; }
+    // Refused, or a read-only volume; anything else (gone, not a regular
+    // file) is for the viewer to report.
+    if (!wq_is_denied(err) && err != EROFS) return nil;
+    wq_log(@"open: %@ opens read-only: writing is refused (%@)", path, wq_errno(err));
+    return wq_errno(err);
+}
+
 NSData *wq_read_range(NSString *path, unsigned long long offset, NSUInteger length, NSString **errorText)
 {
     int fd = wq_open(path, O_RDONLY, 0);
@@ -1994,6 +2046,18 @@ static BOOL wq_entry_is(int dir, const char *name, const struct stat *st)
         (now.st_mode & S_IFMT) == (st->st_mode & S_IFMT);
 }
 
+// unlinkat, asking for a grant on the entry's folder once when the sandbox
+// denies it. A file anyone may read opens without a token, so a delete can be
+// the first call that needs one, and like rename it must retry after granting.
+static int wq_unlinkat_granted(int dir, const char *name, int flags, NSString *path)
+{
+    int rc = unlinkat(dir, name, flags);
+    if (rc != 0 && wq_is_denied(errno) && wq_grant(path.stringByDeletingLastPathComponent)) {
+        rc = unlinkat(dir, name, flags);
+    }
+    return rc;
+}
+
 // Backs a regular file up (into `unitStamp`, or a new unit) and removes it.
 static BOOL wq_delete_regular(NSString *path, const struct stat *st, NSString *unitStamp, NSString **errorText)
 {
@@ -2004,7 +2068,7 @@ static BOOL wq_delete_regular(NSString *path, const struct stat *st, NSString *u
     const char *name = path.lastPathComponent.fileSystemRepresentation;
     // The name must still be the backed-up file right before it is unlinked.
     if (!wq_entry_is(mutation.parent, name, &mutation.before)) { wq_mutation_close(&mutation); return wq_selection_changed(errorText); }
-    int rc = unlinkat(mutation.parent, name, 0);
+    int rc = wq_unlinkat_granted(mutation.parent, name, 0, path);
     int err = errno;
     wq_mutation_close(&mutation);
     if (rc != 0 && errorText) *errorText = wq_errno(err);
@@ -2060,7 +2124,7 @@ static BOOL wq_delete_regular_at(int dir, NSString *path, const struct stat *st,
         wq_mutation_close(&mutation);
         return wq_selection_changed(errorText);
     }
-    int rc = unlinkat(dir, name, 0);
+    int rc = wq_unlinkat_granted(dir, name, 0, path);
     int err = errno;
     wq_mutation_close(&mutation);
     if (rc != 0 && errorText) *errorText = wq_errno(err);
@@ -2194,7 +2258,7 @@ static BOOL wq_tree_remove_leaf(int dir, NSString *dirPath, const struct stat *d
         const char *name = path.lastPathComponent.fileSystemRepresentation;
         WQ_TREE_HOOK(@"deleteTreeUnlink", path);
         if (!wq_tree_frame_current(dirPath, dirSt) || !wq_entry_is(dir, name, st)) return wq_tree_changed(ctx, path);
-        ok = unlinkat(dir, name, 0) == 0;
+        ok = wq_unlinkat_granted(dir, name, 0, path) == 0;
         if (!ok) error = wq_errno(errno);
     }
     if (!ok) return wq_tree_fail(ctx, path, error);
@@ -3995,7 +4059,7 @@ static void wq_measure_stat_entry(int fd, const char *name, NSString *path, unsi
         else noteLimit([path stringByAppendingPathComponent:@(name)], err);
         return;
     }
-    if (S_ISREG(st.st_mode)) *total += (unsigned long long)MAX((off_t)0, st.st_size);
+    if (S_ISREG(st.st_mode)) *total += wq_allocated_size(&st);
     else if (S_ISDIR(st.st_mode)) {
         NSString *child = [NSFileManager.defaultManager stringWithFileSystemRepresentation:name length:strlen(name)];
         if (child) [pending addObject:[path stringByAppendingPathComponent:child]];
@@ -4025,7 +4089,8 @@ static void wq_measure_directory(int fd, NSString *path, WQScanCancellation *can
     struct attrlist wanted = {0};
     wanted.bitmapcount = ATTR_BIT_MAP_COUNT;
     wanted.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_ERROR | ATTR_CMN_OBJTYPE;
-    wanted.fileattr = ATTR_FILE_DATALENGTH;
+    // The space used on disk, not the length: sparse files count as stored (#110).
+    wanted.fileattr = ATTR_FILE_ALLOCSIZE;
     BOOL bulk = YES;
 #ifdef WQ_ACCESS_TESTING
     if (wq_test_measure_without_bulk) bulk = NO;
@@ -4088,7 +4153,7 @@ static void wq_measure_directory(int fd, NSString *path, WQScanCancellation *can
 #endif
             if (!name || !name[0]) { noteLimit(path, entryError ?: EIO); continue; }
             if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
-            BOOL sized = (returned.fileattr & ATTR_FILE_DATALENGTH) != 0;
+            BOOL sized = (returned.fileattr & ATTR_FILE_ALLOCSIZE) != 0;
             if (entryError || !typed || (type == kWQObjectRegular && !sized)) {
                 // Not answered in bulk: ask for this entry alone.
                 if (entryError && entryError != ENOENT)
@@ -4386,7 +4451,7 @@ static BOOL wq_remove_entry(int parent, NSString *name, NSString *path, unsigned
             errno = unlinkError;
         }
     }
-    if (rc == 0 && !directory && freed) *freed += (unsigned long long)before.st_size;
+    if (rc == 0 && !directory && freed) *freed += wq_allocated_size(&before);
     if (rc != 0) {
         int err = errno;
         wq_log(@"purge: %@ -> %@ (flags 0x%x, uid %u, mode %o)", path, wq_errno(err),

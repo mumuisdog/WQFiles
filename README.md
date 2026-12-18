@@ -75,7 +75,8 @@ Tested by the maintainer on:
 hotd0g was tested with a free certificate, and with TrollStore Lite using
 WQFiles-trollstore.tipa (WQFiles.ipa has no application-identifier, which
 hotd0g needs at least on iOS 16 and 17). Users have also reported WQ Files
-working on iOS 26.5, 26.7.3, 27.2 and 27.3 beta 1. On iOS 27.3 beta 2 or later,
+working on iOS 26.5, 26.7.3, 27.2 and 27.3 beta 1, and with hotd0g on 27.3
+(per hotd0g's author) and 27.4 beta 1. On iOS 27.3 beta 2 or later,
 and on iOS 15 to 18, hotd0g is used; see [Access routes](#access-routes) for
 its signing requirements.
 
@@ -319,6 +320,10 @@ between them.
   asks first). Long-press a folder to share it as a ZIP.
 - **Sort** by name, date modified, date created or size from the ••• menu.
   Long lists sorted by name get an A–Z sidebar.
+- **List or Icons** (••• menu): the list shows each file's size, kind ("JPEG
+  image") and date; Icons shows a grid. **Thumbnails** (on by default) shows
+  pictures and videos by their content in both, and in search results.
+  Pictures over 40 MB keep their icon.
 - **Select** (top right) several items to move, compress or delete them
   together.
 - **Move** and **Copy to Folder…** work across apps: pick the items, open the
@@ -327,7 +332,8 @@ between them.
 - **Long-press menu**: **Duplicate**, **Copy to Folder…** and **Get Info**
   (size, dates, owner, permissions, inode and a file's SHA-256; tap a row to
   copy it, or tap **Permissions** to change them).
-- **••• menu**: **Search Inside Folders…** (names in all subfolders),
+- **••• menu**: **Search Inside Folders…** (names in all subfolders; tap
+  **Select** in the results to move or delete several at once),
   **Largest Files** (the 100 biggest below the folder) and **Add to
   Favorites**. Favorites are listed on the start screen, at the top on new
   installations; the Favorites header's ••• menu moves them under Tools
@@ -407,7 +413,7 @@ Log in an issue if you want the cause looked at.
 | **Show Folder Sizes** | Off | Folders, App Data included, show their size, measured in the background with the rows on screen first. Kept for ten minutes; pull down to measure again. Sorting by size uses them once every folder is measured. |
 | **Keep Data Before Restore** | On | Restoring an app or file backup first backs up what's there now, so a failed restore can be undone. Off: that backup is deleted once the restore succeeded. |
 | **Reopen Last Folder** | Off (on for installations from before 0.9.72) | WQ Files starts in the folder you were in, once the startup check has passed. |
-| **Check for Updates** | On | At most twice a day, downloads the public `source.json` from this repository and shows a note on the start screen when a newer version is out. This is the only connection WQ Files makes itself (Wi-Fi Sharing only listens while its screen is open); nothing about the device or its data is sent. Off: WQ Files stays fully offline. |
+| **Check for Updates** | On | At most twice a day, downloads the public `source.json` from this repository and shows a note on the start screen when a newer version is out. Tapping it opens the release page. On a TrollStore install it offers the release's `WQFiles-trollstore.tipa` instead: **Install with TrollStore** (needs URL Scheme turned on in TrollStore's settings, or iOS opens Magnifier) or **Download in Browser** (TrollStore Lite: always the download). This is the only connection WQ Files makes itself (Wi-Fi Sharing only listens while its screen is open); nothing about the device or its data is sent. Off: WQ Files stays fully offline. |
 | **New Design** | On | The start screen with container cards and Home, Apps, Clean and Backups tabs; Settings opens from the gear. Off: the classic design, one list with Containers, Tools and Settings. Takes effect right away. |
 | **App Store Icons** | Off | Fetches app icons from Apple; see [App names and icons](#app-names-and-icons). |
 
@@ -635,9 +641,10 @@ and only change what you understand.
   patched worse_query there, so WQ Files recognizes these builds by their
   build number and uses hotd0g automatically, as on iOS 15 to 18; no setting
   needs changing. hotd0g needs a FileProvider carrier on iOS 27 (see
-  [Signing: hotd0g](#signing-hotd0g-ios-161718)). It hasn't been tested on
-  27.3 yet: if no folder opens, restart the device, and if it still fails,
-  please open an issue with the Log.
+  [Signing: hotd0g](#signing-hotd0g-ios-161718)). hotd0g's author reports it
+  unfixed in 27.3, and users report it working on 27.4 beta 1: if no folder
+  opens, restart the device, and if it still fails, please open an issue with
+  the Log.
 
 - **LiveContainer**: inside LiveContainer, iOS reports WQ Files' App Group as
   a stand-in folder in LiveContainer's own group, while access tokens are
@@ -851,6 +858,16 @@ The Shortcuts actions are App Intents, which exist in Swift only:
 `appintentsmetadataprocessor` writes the `Metadata.appintents` folder the
 Shortcuts app reads, so the build needs a full Xcode, not only the Command
 Line Tools. The build fails if an action is missing from that metadata.
+
+iOS 27 goes by the SDK the binary names
+([#111](https://github.com/kolbicz/WQFiles/pull/111)). On the iPhone Duo's
+open screen an app built with SDK 26 runs in a phone-sized window with black
+bars, one built with SDK 27.0 still leaves a strip on the right for the status
+bar, and only SDK 27.1 or later fills the screen. Built with an older Xcode,
+`build.sh` therefore stamps SDK 27.1 into the binary after linking
+(`vtool -set-build-version`), keeping the iOS 15.0 minimum; iOS 15 to 18 don't
+read the stamp. With Xcode 27.1 or later nothing is stamped. The build fails if
+the finished binary names an older SDK.
 
 The deployment minimum is iOS 15.0. App Intents (iOS 16) are weak-linked, and
 the Swift object links the toolchain's compatibility libraries for iOS 15. Builds first run the host regression suite,
